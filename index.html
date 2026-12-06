@@ -127,7 +127,9 @@ const state = {
     currentPage: 'matches',
     loading: true,
     selectedMatch: null,
-    betSlip: { matchId: 0, type: '', selection: '', odds: 0, stake: 50 },
+    betSlip: { matchId: 0, type: '', selection: '', odds: 0, stake: 50, requestId: '' },
+    placingBet: false,   // запит ставки в дорозі — кнопка заблокована
+    betSuccess: null,    // дані прийнятої ставки для екрану підтвердження
     expanded: {
         totals: {},
         handicaps: {},
@@ -151,6 +153,8 @@ const state = {
 // API
 // ==========================================
 async function apiRequest(endpoint, options = {}) {
+    const { silent, ...fetchOptions } = options;
+    options = fetchOptions;
     try {
         const headers = {
             'Content-Type': 'application/json',
@@ -173,14 +177,18 @@ async function apiRequest(endpoint, options = {}) {
         if (!response.ok) {
             const text = await response.text();
             console.error('❌ Response:', response.status, text.slice(0, 200));
-            const error = JSON.parse(text);
-            throw new Error(error.error || 'Помилка');
+            let data = {};
+            try { data = JSON.parse(text); } catch (_) {}
+            const err = new Error(data.error || 'Помилка');
+            err.status = response.status;
+            err.data = data;
+            throw err;
         }
 
         return await response.json();
     } catch (error) {
         console.error('API Error:', error.message);
-        showError(error.message);
+        if (!silent) showError(error.message);
         throw error;
     }
 }
@@ -201,10 +209,18 @@ async function loadLeaderboard() {
     state.leaderboard = await apiRequest('/api/leaderboard');
 }
 
-async function placeBet() {
-    const { matchId, type, selection, odds, stake } = state.betSlip;
+function newRequestId() {
+    try { if (crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (_) {}
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+}
 
-    if (stake < 10) {
+async function placeBet() {
+    // Захист від повторних тапів: поки запит у дорозі — ігноруємо
+    if (state.placingBet) return;
+
+    const { matchId, type, selection, odds, stake, requestId } = state.betSlip;
+
+    if (!Number.isFinite(stake) || stake < 10) {
         showError('Мінімум 10 балів');
         return;
     }
@@ -214,25 +230,48 @@ async function placeBet() {
         return;
     }
 
+    state.placingBet = true;
+    render();
+
+    const match = state.matches.find(m => m.id === matchId);
+    const successInfo = {
+        title: match ? `${match.home_team} – ${match.away_team}` : '',
+        type, selection, odds, stake,
+        win: (stake * odds).toFixed(0)
+    };
+
     try {
         const result = await apiRequest('/api/bet', {
             method: 'POST',
-            body: JSON.stringify({ matchId, betType: type, selection, odds, stake })
+            silent: true,
+            body: JSON.stringify({ matchId, betType: type, selection, odds, stake, requestId })
         });
 
         state.user.points = result.newBalance;
-        state.selectedMatch = null;
-        state.currentPage = 'bets';
-
-        await loadMyBets();
-        showSuccess('Ставку прийнято! ✅');
-        if (tg) tg.HapticFeedback.notificationOccurred('success');
-
-        render();
+        state.betSuccess = { ...successInfo, balance: result.newBalance };
+        if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
     } catch (error) {
         console.error('Bet error:', error);
+        if (error.status === 409 && error.data && error.data.duplicate) {
+            // Ставку вже прийнято раніше — показуємо підтвердження, а не помилку
+            try { state.user = await apiRequest('/api/user', { silent: true }); } catch (_) {}
+            state.betSuccess = { ...successInfo, balance: state.user.points, already: true };
+        } else {
+            showError(error.message || 'Не вдалося прийняти ставку');
+        }
+    } finally {
+        state.placingBet = false;
+        render();
     }
 }
+
+window.finishBet = async () => {
+    state.betSuccess = null;
+    state.selectedMatch = null;
+    state.currentPage = 'bets';
+    try { await loadMyBets(); } catch (_) {}
+    render();
+};
 
 // ==========================================
 // УТИЛІТИ
@@ -1025,8 +1064,41 @@ function renderLeaderboard() {
 function renderBetModal() {
     if (!state.selectedMatch) return '';
 
+    // ── Екран підтвердження прийнятої ставки ──
+    if (state.betSuccess) {
+        const b = state.betSuccess;
+        return `
+        <div class="fixed inset-0 bg-black bg-opacity-60 flex items-end justify-center p-0 z-50 sm:items-center sm:p-4">
+            <div class="bg-white rounded-t-2xl sm:rounded-2xl p-5 w-full max-w-md shadow-2xl text-center">
+                <div class="mx-auto mb-3 w-16 h-16 rounded-full bg-[#E4F5EC] border-2 border-[#2D8055] flex items-center justify-center text-3xl">✅</div>
+                <p class="text-lg font-bold text-[#1C0A10]">${b.already ? 'Ставку вже прийнято' : 'Ставку прийнято!'}</p>
+                <p class="text-xs text-[#7B5C68] mb-4">${b.already ? 'Повторне натискання не створило нову ставку' : 'Ставка збережена і з\'явилась у розділі «Ставки»'}</p>
+
+                <div class="jersey-bg rounded-xl p-3 mb-3 text-white text-left">
+                    <p class="font-bold text-sm leading-tight">${b.title}</p>
+                    <p class="text-xs opacity-80 mt-0.5">${b.type} · ${b.selection}</p>
+                </div>
+
+                <div class="grid grid-cols-3 gap-1 text-xs bg-[#FBF7EF] border border-[#E4D5BA] rounded-xl p-2.5 mb-3">
+                    <div><p class="text-[9px] text-[#7B5C68] uppercase tracking-wide">Ставка</p><p class="font-bold text-sm text-[#1C0A10]">${b.stake}</p></div>
+                    <div class="border-x border-[#E4D5BA]"><p class="text-[9px] text-[#7B5C68] uppercase tracking-wide">Коеф.</p><p class="font-bold text-sm text-[#4A3040]">${b.odds}</p></div>
+                    <div><p class="text-[9px] text-[#7B5C68] uppercase tracking-wide">Можл. виграш</p><p class="font-bold text-sm text-[#2D6040]">${b.win}</p></div>
+                </div>
+
+                <p class="text-xs text-[#7B5C68] mb-4">Баланс: <span class="font-bold text-[#8B1A2E]">${b.balance}</span> балів</p>
+
+                <button onclick="finishBet()"
+                    class="w-full jersey-bg text-white font-semibold py-3 rounded-xl active:scale-95 shadow-md">
+                    До моїх ставок
+                </button>
+            </div>
+        </div>
+        `;
+    }
+
     const match = state.matches.find(m => m.id === state.selectedMatch);
     if (!match) return '';
+    const busy = state.placingBet;
 
     return `
         <div class="fixed inset-0 bg-black bg-opacity-60 flex items-end justify-center p-0 z-50 sm:items-center sm:p-4" onclick="closeModal(event)">
@@ -1051,12 +1123,12 @@ function renderBetModal() {
                 <!-- Сума ставки -->
                 <div class="mb-3">
                     <label class="block text-xs font-semibold text-[#4A3040] mb-1.5 uppercase tracking-wide">Сума ставки (бали)</label>
-                    <input id="stake" type="number" min="10" max="${state.user.points}" value="${state.betSlip.stake}"
+                    <input id="stake" type="number" min="10" max="${state.user.points}" value="${state.betSlip.stake}" ${busy ? 'disabled' : ''}
                         class="w-full border border-[#D8C8A8] bg-[#FBF7EF] rounded-xl px-4 py-2.5 text-lg font-bold text-[#1C0A10] focus:outline-none focus:border-[#8B1A2E]"
                         oninput="updateStake(this.value)">
                     <div class="grid grid-cols-4 gap-1.5 mt-2">
                         ${[50, 100, 250, 500].map(a => `
-                            <button onclick="setStake(${a})"
+                            <button onclick="setStake(${a})" ${busy ? 'disabled' : ''}
                                 class="bg-[#F5EDD8] hover:bg-[#EDE1C8] border border-[#D8C8A8] rounded-lg py-1.5 text-xs font-semibold text-[#4A3040] active:scale-95 transition-colors">${a}</button>
                         `).join('')}
                     </div>
@@ -1070,13 +1142,17 @@ function renderBetModal() {
 
                 <!-- Кнопки -->
                 <div class="flex gap-2.5">
-                    <button onclick="state.selectedMatch = null; render()"
-                        class="flex-1 bg-[#F5EDD8] hover:bg-[#EDE1C8] border border-[#D8C8A8] text-[#4A3040] font-semibold py-3 rounded-xl active:scale-95 transition-colors">
+                    <button onclick="if (!state.placingBet) { state.selectedMatch = null; render(); }"
+                        ${busy ? 'disabled' : ''}
+                        class="flex-1 bg-[#F5EDD8] hover:bg-[#EDE1C8] border border-[#D8C8A8] text-[#4A3040] font-semibold py-3 rounded-xl active:scale-95 transition-colors ${busy ? 'opacity-40' : ''}">
                         Скасувати
                     </button>
                     <button onclick="placeBet()"
-                        class="flex-1 jersey-bg text-white font-semibold py-3 rounded-xl active:scale-95 shadow-md">
-                        Поставити
+                        ${busy ? 'disabled' : ''}
+                        class="flex-1 jersey-bg text-white font-semibold py-3 rounded-xl shadow-md flex items-center justify-center gap-2 ${busy ? 'opacity-80' : 'active:scale-95'}">
+                        ${busy
+                            ? '<span class="inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span> Приймаємо…'
+                            : 'Поставити'}
                     </button>
                 </div>
             </div>
@@ -1350,12 +1426,15 @@ window.changePage = async (page) => {
 
 window.openBet = (matchId, type, selection, odds) => {
     state.selectedMatch = matchId;
-    state.betSlip = { matchId, type, selection, odds, stake: 50 };
+    if (state.placingBet) return;
+    state.betSuccess = null;
+    state.betSlip = { matchId, type, selection, odds, stake: 50, requestId: newRequestId() };
     if (tg) tg.HapticFeedback.impactOccurred('medium');
     render();
 };
 
 window.closeModal = (e) => {
+    if (state.placingBet || state.betSuccess) return;
     if (e.target === e.currentTarget) {
         state.selectedMatch = null;
         render();
@@ -1369,6 +1448,7 @@ window.updateStake = (val) => {
 };
 
 window.setStake = (amt) => {
+    if (state.placingBet) return;
     state.betSlip.stake = amt;
     document.getElementById('stake').value = amt;
     updateStake(amt);
